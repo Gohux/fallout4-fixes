@@ -1,19 +1,19 @@
-// Fallout4ModernPatch v1.0.0 - Single-file 64-bit dxgi.dll proxy patch for Fallout 4
+// Fallout4ModernPatch v1.1.0 - Single-file 64-bit dxgi.dll proxy patch for Fallout 4
+// Repository: https://github.com/Gohux/fallout4-fixes
 // Compatible with: Windows 10/11 (Desktop & Handhelds: Legion Go S Z2 Go, ROG Ally, Legion Go)
 //                  and Steam Deck / SteamOS / Proton (WINEDLLOVERRIDES="dxgi=n,b" %command%)
 //
 // Zero-config, 100% self-contained single DLL:
-//  - Direct IAT hook on D3D11CreateDeviceAndSwapChain (works alongside ENB/ReShade/DXVK/F4SE)
+//  - SteamStub-safe IAT hook on D3D11CreateDeviceAndSwapChain (installed in DllMain AND re-verified
+//    in CreateDXGIFactory* after SteamStub unpacks, coexisting with ENB/ReShade/DXVK/F4SE)
 //  - Modern DXGI Flip Model (FLIP_DISCARD + 3 buffers + ALLOW_TEARING) with zero-mutex Present()
-//  - 60+ FPS unlock with safe 120 FPS default cap + Havok physics scaling (no terminal/lockpick bugs)
-//  - High-performance GPU selection (DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE + Optimus/AMD exports)
-//  - GPU command queue priority (+5) & low-latency render queue (SetMaximumFrameLatency(1))
+//  - 60+ FPS unlock (SyncInterval=0 + ALLOW_TEARING + Fallout4Custom.ini iPresentInterval=0)
+//    with safe 120 FPS default cap + Havok physics scaling (no terminal/lockpick/dialogue bugs)
+//  - High-performance GPU selection, GPU command queue priority (+5), low-latency queue (MaxLatency=1)
 //  - CPU scheduling priority (ABOVE_NORMAL), 1ms timer, Windows 11 EcoQoS & Timer Resolution fixes
-//  - Built-in GPU/APU-aware Auto-INI optimizer:
-//      * Fixes RTX 2000/3000/4000 Weapon Debris CTD (bNVFlexEnable=0)
-//      * Enables Creation Engine multi-threaded CPU subsystems & bForceIgnoreSmoothness=1
-//      * Fixes extreme fMeshLODLevel1/2FadeDist=999999 and downtown Boston draw-call bottlenecks
-//      * Auto-detects Desktop GPU vs Handheld/APU (Legion Go S Z2 Go / 680M / Steam Deck)
+//  - Registry-aware Documents resolver (supports Windows 11 OneDrive Documents & Proton prefixes)
+//  - Deep GPU/CPU/RAM Auto-INI optimizer writing to Fallout4Custom.ini (overrides launcher resets),
+//    Fallout4.ini, and Fallout4Prefs.ini with one-time .orig.bak backups
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -29,6 +29,7 @@
 
 #pragma comment(lib, "winmm.lib")
 #pragma comment(lib, "user32.lib")
+#pragma comment(lib, "advapi32.lib")
 
 extern "C" {
     __declspec(dllexport) DWORD NvOptimusEnablement = 0x00000001;
@@ -51,7 +52,7 @@ struct PatchConfig {
     bool boostGPUPriority  = true;   // IDXGIDevice::SetGPUThreadPriority(+5)
     bool boostCPUPriority  = true;   // SetPriorityClass(ABOVE_NORMAL_PRIORITY_CLASS)
     bool preferHighPerfGPU = true;   // DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE on hybrid systems
-    bool autoOptimizeINI   = true;   // Built-in GPU/APU-aware Fallout4.ini / Fallout4Prefs.ini optimizer
+    bool autoOptimizeINI   = true;   // Built-in GPU/APU-aware Fallout4 INI optimizer
     bool highResTimer      = true;   // timeBeginPeriod(1) for smoother frame pacing
     bool disableThrottling = true;   // Disable Windows 11 EcoQoS & Timer Resolution Throttling
     bool enableLog         = false;  // Write Fallout4Patch.log next to dxgi.dll
@@ -153,8 +154,7 @@ static void ApplyCPUAndPowerOptimizations() {
 }
 
 // ---------------------------------------------------------------------------
-// Built-in GPU/APU-Aware Auto-INI Optimizer (runs before Fallout 4 reads INIs)
-// Uses pure kernel32.dll APIs (100% loader-lock safe in DLL_PROCESS_ATTACH)
+// Registry & OneDrive-Aware Documents Folder Resolver + Auto-INI Optimizer
 // ---------------------------------------------------------------------------
 static bool IsFallout4HostProcess() {
     wchar_t exePath[MAX_PATH] = {};
@@ -167,6 +167,46 @@ static bool IsFallout4HostProcess() {
 static bool FileExistsW(const wchar_t* path) {
     DWORD attr = GetFileAttributesW(path);
     return (attr != INVALID_FILE_ATTRIBUTES) && ((attr & FILE_ATTRIBUTE_DIRECTORY) == 0);
+}
+
+static bool DirExistsW(const wchar_t* path) {
+    DWORD attr = GetFileAttributesW(path);
+    return (attr != INVALID_FILE_ATTRIBUTES) && ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
+}
+
+static bool ResolveFallout4DocsDir(wchar_t outDir[MAX_PATH]) {
+    // 1. Check Windows Registry User Shell Folders\Personal (handles OneDrive & custom Documents paths)
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders",
+                      0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+        wchar_t rawPath[MAX_PATH] = {};
+        DWORD size = sizeof(rawPath);
+        DWORD type = 0;
+        if (RegQueryValueExW(hKey, L"Personal", nullptr, &type,
+                             reinterpret_cast<LPBYTE>(rawPath), &size) == ERROR_SUCCESS) {
+            wchar_t expanded[MAX_PATH] = {};
+            if (ExpandEnvironmentStringsW(rawPath, expanded, MAX_PATH) > 0) {
+                swprintf_s(outDir, MAX_PATH, L"%s\\My Games\\Fallout4", expanded);
+                if (DirExistsW(outDir)) {
+                    RegCloseKey(hKey);
+                    return true;
+                }
+            }
+        }
+        RegCloseKey(hKey);
+    }
+
+    // 2. Fallback: %USERPROFILE%\Documents and %USERPROFILE%\OneDrive\Documents
+    wchar_t userProfile[MAX_PATH] = {};
+    if (GetEnvironmentVariableW(L"USERPROFILE", userProfile, MAX_PATH) > 0) {
+        swprintf_s(outDir, MAX_PATH, L"%s\\Documents\\My Games\\Fallout4", userProfile);
+        if (DirExistsW(outDir)) return true;
+
+        swprintf_s(outDir, MAX_PATH, L"%s\\OneDrive\\Documents\\My Games\\Fallout4", userProfile);
+        if (DirExistsW(outDir)) return true;
+    }
+    return false;
 }
 
 static void ClampIniIntMax(const wchar_t* iniPath, const wchar_t* section, const wchar_t* key, int maxVal) {
@@ -241,16 +281,21 @@ static bool DetectHandheldOrAPU(const wchar_t* prefsIniPath) {
 static void AutoOptimizeFallout4INIs() {
     if (!g_cfg.autoOptimizeINI || !IsFallout4HostProcess()) return;
 
-    wchar_t userProfile[MAX_PATH] = {};
-    if (GetEnvironmentVariableW(L"USERPROFILE", userProfile, MAX_PATH) == 0) return;
+    wchar_t docsDir[MAX_PATH] = {};
+    if (!ResolveFallout4DocsDir(docsDir)) return;
 
     wchar_t fo4Ini[MAX_PATH] = {};
     wchar_t prefsIni[MAX_PATH] = {};
-    swprintf_s(fo4Ini,   L"%s\\Documents\\My Games\\Fallout4\\Fallout4.ini", userProfile);
-    swprintf_s(prefsIni, L"%s\\Documents\\My Games\\Fallout4\\Fallout4Prefs.ini", userProfile);
+    wchar_t customIni[MAX_PATH] = {};
+    swprintf_s(fo4Ini,    L"%s\\Fallout4.ini", docsDir);
+    swprintf_s(prefsIni,  L"%s\\Fallout4Prefs.ini", docsDir);
+    swprintf_s(customIni, L"%s\\Fallout4Custom.ini", docsDir);
 
     const bool isHandheld = FileExistsW(prefsIni) ? DetectHandheldOrAPU(prefsIni) : false;
+    const wchar_t* fMaxTime        = (g_cfg.maxFPS >= 140 || g_cfg.maxFPS == 0) ? L"0.0069" : L"0.0083";
+    const wchar_t* fMaxTimeComplex = (g_cfg.maxFPS >= 140 || g_cfg.maxFPS == 0) ? L"0.0138" : L"0.0166";
 
+    // 1. Patch Fallout4.ini
     if (FileExistsW(fo4Ini)) {
         wchar_t bakPath[MAX_PATH] = {};
         swprintf_s(bakPath, L"%s.orig.bak", fo4Ini);
@@ -258,30 +303,32 @@ static void AutoOptimizeFallout4INIs() {
 
         if (g_cfg.unlockFPS) {
             WritePrivateProfileStringW(L"Display", L"iPresentInterval", L"0", fo4Ini);
-            // Match Havok timestep to target framerate (default 120 FPS = 0.0083)
-            const wchar_t* fMaxTime = (g_cfg.maxFPS >= 140 || g_cfg.maxFPS == 0) ? L"0.0069" : L"0.0083";
-            const wchar_t* fMaxTimeComplex = (g_cfg.maxFPS >= 140 || g_cfg.maxFPS == 0) ? L"0.0138" : L"0.0166";
             WritePrivateProfileStringW(L"HAVOK", L"fMaxTime", fMaxTime, fo4Ini);
             WritePrivateProfileStringW(L"HAVOK", L"fMaxTimeComplex", fMaxTimeComplex, fo4Ini);
             WritePrivateProfileStringW(L"HAVOK", L"uMaxNumPhysicsStepsPerUpdate", L"3", fo4Ini);
         }
 
-        // Enable Creation Engine multi-threaded CPU subsystems (zero visual loss)
-        WritePrivateProfileStringW(L"General", L"bUseThreadedParticleSystem", L"1", fo4Ini);
-        WritePrivateProfileStringW(L"General", L"bUseThreadedBlood",          L"1", fo4Ini);
-        WritePrivateProfileStringW(L"General", L"bUseThreadedMorpher",        L"1", fo4Ini);
-        WritePrivateProfileStringW(L"General", L"bUseThreadedTempEffects",    L"1", fo4Ini);
-        WritePrivateProfileStringW(L"General", L"bUseThreadedTextures",       L"1", fo4Ini);
-        WritePrivateProfileStringW(L"General", L"bUseThreadedMeshes",         L"1", fo4Ini);
-        WritePrivateProfileStringW(L"General", L"bUseThreadedLOD",            L"1", fo4Ini);
+        // Deep CPU multi-threading & deferred D3D11 rendering flags (zero visual loss)
+        WritePrivateProfileStringW(L"Display", L"bDeferredCommands",             L"1", fo4Ini);
+        WritePrivateProfileStringW(L"Display", L"bMultiThreadedAccumulation",    L"1", fo4Ini);
+        WritePrivateProfileStringW(L"Display", L"bMultiThreadedRenderingUNP",    L"1", fo4Ini);
+        WritePrivateProfileStringW(L"Display", L"bDynamicObjectQueryManager",    L"1", fo4Ini);
+        WritePrivateProfileStringW(L"General", L"bUseThreadedParticleSystem",    L"1", fo4Ini);
+        WritePrivateProfileStringW(L"General", L"bUseThreadedBlood",             L"1", fo4Ini);
+        WritePrivateProfileStringW(L"General", L"bUseThreadedMorpher",           L"1", fo4Ini);
+        WritePrivateProfileStringW(L"General", L"bUseThreadedTempEffects",       L"1", fo4Ini);
+        WritePrivateProfileStringW(L"General", L"bUseThreadedTextures",          L"1", fo4Ini);
+        WritePrivateProfileStringW(L"General", L"bUseThreadedMeshes",            L"1", fo4Ini);
+        WritePrivateProfileStringW(L"General", L"bUseThreadedLOD",               L"1", fo4Ini);
+        WritePrivateProfileStringW(L"General", L"iPreloadSizeLimit",             L"268435456", fo4Ini);
         WritePrivateProfileStringW(L"BackgroundLoad", L"bUseMultiThreadedFaceGen", L"1", fo4Ini);
         WritePrivateProfileStringW(L"BackgroundLoad", L"bUseMultiThreadedTrees",   L"1", fo4Ini);
         WritePrivateProfileStringW(L"BackgroundLoad", L"bBackgroundLoadLipFiles",  L"1", fo4Ini);
 
-        // Grass overdraw optimization (vanilla is 20 -> huge fillrate & RAM savings with lush visuals)
-        ClampIniIntMin(fo4Ini, L"Grass", L"iMinGrassSize", isHandheld ? 65 : 50);
+        ClampIniIntMin(fo4Ini, L"Grass", L"iMinGrassSize", isHandheld ? 60 : 50);
     }
 
+    // 2. Patch Fallout4Prefs.ini
     if (FileExistsW(prefsIni)) {
         wchar_t bakPath[MAX_PATH] = {};
         swprintf_s(bakPath, L"%s.orig.bak", prefsIni);
@@ -291,11 +338,11 @@ static void AutoOptimizeFallout4INIs() {
             WritePrivateProfileStringW(L"Display", L"iPresentInterval", L"0", prefsIni);
         }
 
-        // Eliminate artificial camera frame-smoothing micro-stutter
-        WritePrivateProfileStringW(L"Display", L"bForceIgnoreSmoothness", L"1", prefsIni);
-
-        // Critical RTX 2000/3000/4000 crash fix: disable NVIDIA Flex Weapon Debris CTD
-        WritePrivateProfileStringW(L"NVFlex", L"bNVFlexEnable", L"0", prefsIni);
+        // Core GPU/CPU efficiency & RTX crash fix
+        WritePrivateProfileStringW(L"Display", L"bForceIgnoreSmoothness",              L"1", prefsIni);
+        WritePrivateProfileStringW(L"Display", L"bComputeShaderDeferredTiledLighting", L"1", prefsIni);
+        WritePrivateProfileStringW(L"Display", L"bSinglePassDirShadow",                L"1", prefsIni);
+        WritePrivateProfileStringW(L"NVFlex",  L"bNVFlexEnable",                       L"0", prefsIni);
 
         // Fix infinite mesh LOD fade distances (999999.0 kills downtown Boston CPU draw calls)
         ClampIniFloatMax(prefsIni, L"Display", L"fMeshLODLevel1FadeDist", 10000.0, L"3500.0000");
@@ -303,19 +350,25 @@ static void AutoOptimizeFallout4INIs() {
 
         if (isHandheld) {
             // Balanced handheld/APU profile (Legion Go S Z2 Go / 680M, Steam Deck, ROG Ally)
-            ClampIniIntMax(prefsIni,   L"Display",        L"iShadowMapResolution",       1024);
-            ClampIniFloatMax(prefsIni, L"Display",        L"fDirShadowDistance",         3000.0, L"3000.0000");
-            ClampIniFloatMax(prefsIni, L"Display",        L"fShadowDistance",            3000.0, L"3000.0000");
-            ClampIniIntMax(prefsIni,   L"Display",        L"iMaxFocusShadows",           2);
-            ClampIniIntMax(prefsIni,   L"Display",        L"iVolumetricLightingQuality", 0);
-            WritePrivateProfileStringW(L"Display",        L"bPrecipitationOcclusion",    L"0", prefsIni);
-            WritePrivateProfileStringW(L"Display",        L"bEnableRainOcclusion",       L"0", prefsIni);
-            WritePrivateProfileStringW(L"LightingShader", L"bScreenSpaceReflections",    L"0", prefsIni);
-            WritePrivateProfileStringW(L"NVHBAO",         L"bEnable",                    L"0", prefsIni);
-            ClampIniIntMax(prefsIni,   L"Display",        L"iMaxDecalsPerFrame",         40);
-            ClampIniIntMax(prefsIni,   L"Display",        L"iMaxSkinDecalsPerFrame",     12);
-            ClampIniIntMax(prefsIni,   L"Particles",      L"iMaxDesired",                450);
-            ClampIniFloatMax(prefsIni, L"LOD",            L"fLODFadeOutMultObjects",     10.0, L"9.0000");
+            // Keeps godrays & native SSAO visible while removing heavy GameWorks/fillrate overhead
+            ClampIniIntMax(prefsIni,   L"Display",        L"iShadowMapResolution",        1024);
+            ClampIniFloatMax(prefsIni, L"Display",        L"fDirShadowDistance",          3000.0, L"3000.0000");
+            ClampIniFloatMax(prefsIni, L"Display",        L"fShadowDistance",             3000.0, L"3000.0000");
+            ClampIniIntMax(prefsIni,   L"Display",        L"iMaxFocusShadows",            2);
+            ClampIniIntMax(prefsIni,   L"Display",        L"uiShadowFilter",              2);
+            ClampIniIntMax(prefsIni,   L"Display",        L"uiOrthoShadowFilter",         2);
+            ClampIniIntMax(prefsIni,   L"Display",        L"iMaxAnisotropy",              8);
+            ClampIniIntMax(prefsIni,   L"Display",        L"iVolumetricLightingQuality",  0);
+            ClampIniFloatMax(prefsIni, L"Display",        L"fTessFactorMaxDistanceScale", 50.0, L"50.0000");
+            WritePrivateProfileStringW(L"Display",        L"bPrecipitationOcclusion",     L"0", prefsIni);
+            WritePrivateProfileStringW(L"Display",        L"bEnableRainOcclusion",        L"0", prefsIni);
+            WritePrivateProfileStringW(L"LightingShader", L"bScreenSpaceReflections",     L"0", prefsIni);
+            WritePrivateProfileStringW(L"NVHBAO",         L"bEnable",                     L"0", prefsIni);
+            WritePrivateProfileStringW(L"Display",        L"bSAOEnable",                  L"1", prefsIni);
+            ClampIniIntMax(prefsIni,   L"Display",        L"iMaxDecalsPerFrame",          40);
+            ClampIniIntMax(prefsIni,   L"Display",        L"iMaxSkinDecalsPerFrame",      12);
+            ClampIniIntMax(prefsIni,   L"Particles",      L"iMaxDesired",                 450);
+            ClampIniFloatMax(prefsIni, L"LOD",            L"fLODFadeOutMultObjects",      10.0, L"9.0000");
         } else {
             // High-visuals / high-FPS Desktop GPU profile
             ClampIniIntMax(prefsIni,   L"Display",   L"iShadowMapResolution",       2048);
@@ -324,9 +377,18 @@ static void AutoOptimizeFallout4INIs() {
             ClampIniIntMax(prefsIni,   L"Display",   L"iVolumetricLightingQuality", 1);
             ClampIniFloatMax(prefsIni, L"LOD",       L"fLODFadeOutMultObjects",     15.0, L"12.0000");
         }
-
-        LogMsg("AutoOptimizeFallout4INIs completed (profile=%s)", isHandheld ? "Handheld/APU" : "Desktop GPU");
     }
+
+    // 3. Patch Fallout4Custom.ini (loaded LAST by Fallout 4 — survives Fallout4Launcher resets!)
+    if (g_cfg.unlockFPS) {
+        WritePrivateProfileStringW(L"Display", L"iPresentInterval", L"0", customIni);
+        WritePrivateProfileStringW(L"HAVOK",   L"fMaxTime", fMaxTime, customIni);
+        WritePrivateProfileStringW(L"HAVOK",   L"fMaxTimeComplex", fMaxTimeComplex, customIni);
+        WritePrivateProfileStringW(L"HAVOK",   L"uMaxNumPhysicsStepsPerUpdate", L"3", customIni);
+    }
+    WritePrivateProfileStringW(L"Display", L"bForceIgnoreSmoothness", L"1", customIni);
+
+    LogMsg("AutoOptimizeFallout4INIs completed (profile=%s)", isHandheld ? "Handheld/APU" : "Desktop GPU");
 }
 
 static BOOL CALLBACK InitRealDXGIOnce(PINIT_ONCE, PVOID, PVOID*) {
@@ -575,7 +637,7 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// Direct IAT Hook for D3D11CreateDeviceAndSwapChain in Main Executable
+// Direct SteamStub-Safe IAT Hook for D3D11CreateDeviceAndSwapChain
 // ---------------------------------------------------------------------------
 static HRESULT WINAPI Hooked_D3D11CreateDeviceAndSwapChain(
     IDXGIAdapter* pAdapter,
@@ -701,13 +763,17 @@ static bool InstallD3D11IATHook() {
             if (IMAGE_SNAP_BY_ORDINAL(origThunk->u1.Ordinal)) continue;
             auto importByName = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + origThunk->u1.AddressOfData);
             if (strcmp(importByName->Name, "D3D11CreateDeviceAndSwapChain") == 0) {
+                const auto hookAddr = reinterpret_cast<ULONG_PTR>(&Hooked_D3D11CreateDeviceAndSwapChain);
+                if (iatThunk->u1.Function == hookAddr) {
+                    return true; // Already hooked
+                }
                 DWORD oldProtect = 0;
                 if (VirtualProtect(&iatThunk->u1.Function, sizeof(void*), PAGE_READWRITE, &oldProtect)) {
                     g_origD3D11CreateDeviceAndSwapChain =
                         reinterpret_cast<PFN_D3D11CreateDeviceAndSwapChain>(iatThunk->u1.Function);
-                    iatThunk->u1.Function = reinterpret_cast<ULONG_PTR>(&Hooked_D3D11CreateDeviceAndSwapChain);
+                    iatThunk->u1.Function = hookAddr;
                     VirtualProtect(&iatThunk->u1.Function, sizeof(void*), oldProtect, &oldProtect);
-                    LogMsg("IAT hook installed on main executable d3d11.dll!D3D11CreateDeviceAndSwapChain");
+                    LogMsg("IAT hook installed/re-verified on d3d11.dll!D3D11CreateDeviceAndSwapChain");
                     return true;
                 }
             }
@@ -845,6 +911,8 @@ private:
 };
 
 static HRESULT WrapFactoryIfSupported(REFIID riid, void** ppFactory) {
+    // Re-verify IAT hook right here (after SteamStub .bind has finished unpacking!)
+    InstallD3D11IATHook();
     if (!ppFactory || !*ppFactory) return S_OK;
     if (riid == __uuidof(IDXGIFactory) ||
         riid == __uuidof(IDXGIFactory1) ||
@@ -979,7 +1047,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
             }
         }
         bool hooked = InstallD3D11IATHook();
-        LogMsg("Fallout4ModernPatch v1.0.0 loaded (IATHook=%d UnlockFPS=%d MaxFPS=%d FlipModel=%d Tearing=%d Latency=%d AutoINI=%d)",
+        LogMsg("Fallout4ModernPatch v1.1.0 loaded (IATHook=%d UnlockFPS=%d MaxFPS=%d FlipModel=%d Tearing=%d Latency=%d AutoINI=%d)",
                hooked, g_cfg.unlockFPS, g_cfg.maxFPS, g_cfg.forceFlipModel, g_cfg.allowTearing, g_cfg.maxFrameLatency, g_cfg.autoOptimizeINI);
     } else if (fdwReason == DLL_PROCESS_DETACH) {
         if (g_timerEnabled) {
