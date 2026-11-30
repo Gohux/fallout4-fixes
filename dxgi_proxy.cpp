@@ -1,0 +1,995 @@
+// Fallout4ModernPatch v1.0.0 - Single-file 64-bit dxgi.dll proxy patch for Fallout 4
+// Compatible with: Windows 10/11 (Desktop & Handhelds: Legion Go S Z2 Go, ROG Ally, Legion Go)
+//                  and Steam Deck / SteamOS / Proton (WINEDLLOVERRIDES="dxgi=n,b" %command%)
+//
+// Zero-config, 100% self-contained single DLL:
+//  - Direct IAT hook on D3D11CreateDeviceAndSwapChain (works alongside ENB/ReShade/DXVK/F4SE)
+//  - Modern DXGI Flip Model (FLIP_DISCARD + 3 buffers + ALLOW_TEARING) with zero-mutex Present()
+//  - 60+ FPS unlock with safe 120 FPS default cap + Havok physics scaling (no terminal/lockpick bugs)
+//  - High-performance GPU selection (DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE + Optimus/AMD exports)
+//  - GPU command queue priority (+5) & low-latency render queue (SetMaximumFrameLatency(1))
+//  - CPU scheduling priority (ABOVE_NORMAL), 1ms timer, Windows 11 EcoQoS & Timer Resolution fixes
+//  - Built-in GPU/APU-aware Auto-INI optimizer:
+//      * Fixes RTX 2000/3000/4000 Weapon Debris CTD (bNVFlexEnable=0)
+//      * Enables Creation Engine multi-threaded CPU subsystems & bForceIgnoreSmoothness=1
+//      * Fixes extreme fMeshLODLevel1/2FadeDist=999999 and downtown Boston draw-call bottlenecks
+//      * Auto-detects Desktop GPU vs Handheld/APU (Legion Go S Z2 Go / 680M / Steam Deck)
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <mmsystem.h>
+#include <d3d11.h>
+#include <dxgi1_6.h>
+#include <cstdio>
+#include <cstdlib>
+#include <cstdint>
+#include <cstdarg>
+#include <cstring>
+#include <cwctype>
+
+#pragma comment(lib, "winmm.lib")
+#pragma comment(lib, "user32.lib")
+
+extern "C" {
+    __declspec(dllexport) DWORD NvOptimusEnablement = 0x00000001;
+    __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+}
+
+#ifndef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+#define PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION 0x4
+#endif
+
+// ---------------------------------------------------------------------------
+// Configuration (Zero-config defaults; optional Fallout4Patch.ini next to dxgi.dll)
+// ---------------------------------------------------------------------------
+struct PatchConfig {
+    bool unlockFPS         = true;   // Override VSync (SyncInterval=0) for 60+ FPS & faster loading screens
+    int  maxFPS            = 120;    // 120 = physics/terminal/lockpick-safe 60+ FPS sweet spot; 0 = unlimited
+    bool forceFlipModel    = true;   // Upgrade BitBlt swapchain to DXGI_SWAP_EFFECT_FLIP_DISCARD (3 buffers)
+    bool allowTearing      = true;   // Enable DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING / VRR when supported
+    int  maxFrameLatency   = 1;      // IDXGIDevice1::SetMaximumFrameLatency (1 = lowest latency, 0 = disabled)
+    bool boostGPUPriority  = true;   // IDXGIDevice::SetGPUThreadPriority(+5)
+    bool boostCPUPriority  = true;   // SetPriorityClass(ABOVE_NORMAL_PRIORITY_CLASS)
+    bool preferHighPerfGPU = true;   // DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE on hybrid systems
+    bool autoOptimizeINI   = true;   // Built-in GPU/APU-aware Fallout4.ini / Fallout4Prefs.ini optimizer
+    bool highResTimer      = true;   // timeBeginPeriod(1) for smoother frame pacing
+    bool disableThrottling = true;   // Disable Windows 11 EcoQoS & Timer Resolution Throttling
+    bool enableLog         = false;  // Write Fallout4Patch.log next to dxgi.dll
+};
+
+static PatchConfig g_cfg;
+static HMODULE g_realDXGI = nullptr;
+static INIT_ONCE g_dxgiInitOnce = INIT_ONCE_STATIC_INIT;
+static bool g_timerEnabled = false;
+static wchar_t g_baseDir[MAX_PATH] = {};
+
+using PFN_D3D11CreateDeviceAndSwapChain = HRESULT(WINAPI*)(
+    IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT,
+    const D3D_FEATURE_LEVEL*, UINT, UINT,
+    const DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**,
+    ID3D11Device**, D3D_FEATURE_LEVEL*, ID3D11DeviceContext**);
+
+static PFN_D3D11CreateDeviceAndSwapChain g_origD3D11CreateDeviceAndSwapChain = nullptr;
+
+static void LogMsg(const char* fmt, ...) {
+    if (!g_cfg.enableLog) return;
+    wchar_t logPath[MAX_PATH];
+    swprintf_s(logPath, L"%s\\Fallout4Patch.log", g_baseDir);
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, logPath, L"a") == 0 && f) {
+        va_list args;
+        va_start(args, fmt);
+        vfprintf(f, fmt, args);
+        fprintf(f, "\n");
+        va_end(args);
+        fclose(f);
+    }
+}
+
+static void LoadConfig(HMODULE hSelf) {
+    GetModuleFileNameW(hSelf, g_baseDir, MAX_PATH);
+    wchar_t* slash = wcsrchr(g_baseDir, L'\\');
+    if (slash) *slash = L'\0';
+
+    wchar_t iniPath[MAX_PATH];
+    swprintf_s(iniPath, L"%s\\Fallout4Patch.ini", g_baseDir);
+
+    g_cfg.unlockFPS         = GetPrivateProfileIntW(L"Patch", L"UnlockFPS",         1,   iniPath) != 0;
+    g_cfg.maxFPS            = GetPrivateProfileIntW(L"Patch", L"MaxFPS",            120, iniPath);
+    g_cfg.forceFlipModel    = GetPrivateProfileIntW(L"Patch", L"ForceFlipModel",    1,   iniPath) != 0;
+    g_cfg.allowTearing      = GetPrivateProfileIntW(L"Patch", L"AllowTearing",      1,   iniPath) != 0;
+    g_cfg.maxFrameLatency   = GetPrivateProfileIntW(L"Patch", L"MaxFrameLatency",   1,   iniPath);
+    g_cfg.boostGPUPriority  = GetPrivateProfileIntW(L"Patch", L"BoostGPUPriority",  1,   iniPath) != 0;
+    g_cfg.boostCPUPriority  = GetPrivateProfileIntW(L"Patch", L"BoostCPUPriority",  1,   iniPath) != 0;
+    g_cfg.preferHighPerfGPU = GetPrivateProfileIntW(L"Patch", L"PreferHighPerfGPU", 1,   iniPath) != 0;
+    g_cfg.autoOptimizeINI   = GetPrivateProfileIntW(L"Patch", L"AutoOptimizeINI",   1,   iniPath) != 0;
+    g_cfg.highResTimer      = GetPrivateProfileIntW(L"Patch", L"HighResTimer",      1,   iniPath) != 0;
+    g_cfg.disableThrottling = GetPrivateProfileIntW(L"Patch", L"DisableThrottling", 1,   iniPath) != 0;
+    g_cfg.enableLog         = GetPrivateProfileIntW(L"Patch", L"EnableLog",         0,   iniPath) != 0;
+}
+
+static void EnableModernDPI() {
+    HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+    if (!hUser32) return;
+
+    using SetDpiCtxFn = BOOL(WINAPI*)(HANDLE);
+    auto pSetDpiCtx = reinterpret_cast<SetDpiCtxFn>(
+        GetProcAddress(hUser32, "SetProcessDpiAwarenessContext"));
+    if (pSetDpiCtx) {
+        if (pSetDpiCtx(reinterpret_cast<HANDLE>(-4))) return;
+    }
+
+    using SetDpiAwareFn = BOOL(WINAPI*)();
+    auto pSetDpiAware = reinterpret_cast<SetDpiAwareFn>(
+        GetProcAddress(hUser32, "SetProcessDPIAware"));
+    if (pSetDpiAware) {
+        pSetDpiAware();
+    }
+}
+
+static void ApplyCPUAndPowerOptimizations() {
+    if (g_cfg.boostCPUPriority) {
+        SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+    }
+
+    if (!g_cfg.disableThrottling) return;
+    HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+    if (!hKernel32) return;
+
+    using SetProcInfoFn = BOOL(WINAPI*)(HANDLE, PROCESS_INFORMATION_CLASS, LPVOID, DWORD);
+    auto pSetProcInfo = reinterpret_cast<SetProcInfoFn>(
+        GetProcAddress(hKernel32, "SetProcessInformation"));
+    if (!pSetProcInfo) return;
+
+    PROCESS_POWER_THROTTLING_STATE pts{};
+    pts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    pts.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+    pts.StateMask = 0;
+    if (!pSetProcInfo(GetCurrentProcess(), ProcessPowerThrottling, &pts, sizeof(pts))) {
+        pts.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        pts.StateMask = 0;
+        pSetProcInfo(GetCurrentProcess(), ProcessPowerThrottling, &pts, sizeof(pts));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Built-in GPU/APU-Aware Auto-INI Optimizer (runs before Fallout 4 reads INIs)
+// Uses pure kernel32.dll APIs (100% loader-lock safe in DLL_PROCESS_ATTACH)
+// ---------------------------------------------------------------------------
+static bool IsFallout4HostProcess() {
+    wchar_t exePath[MAX_PATH] = {};
+    if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0) return false;
+    const wchar_t* exeName = wcsrchr(exePath, L'\\');
+    exeName = exeName ? (exeName + 1) : exePath;
+    return _wcsicmp(exeName, L"Fallout4.exe") == 0;
+}
+
+static bool FileExistsW(const wchar_t* path) {
+    DWORD attr = GetFileAttributesW(path);
+    return (attr != INVALID_FILE_ATTRIBUTES) && ((attr & FILE_ATTRIBUTE_DIRECTORY) == 0);
+}
+
+static void ClampIniIntMax(const wchar_t* iniPath, const wchar_t* section, const wchar_t* key, int maxVal) {
+    wchar_t buf[64] = {};
+    DWORD len = GetPrivateProfileStringW(section, key, L"", buf, 64, iniPath);
+    if (len > 0) {
+        int cur = _wtoi(buf);
+        if (cur > maxVal) {
+            wchar_t out[32];
+            swprintf_s(out, L"%d", maxVal);
+            WritePrivateProfileStringW(section, key, out, iniPath);
+        }
+    }
+}
+
+static void ClampIniIntMin(const wchar_t* iniPath, const wchar_t* section, const wchar_t* key, int minVal) {
+    wchar_t buf[64] = {};
+    DWORD len = GetPrivateProfileStringW(section, key, L"", buf, 64, iniPath);
+    if (len == 0 || _wtoi(buf) < minVal) {
+        wchar_t out[32];
+        swprintf_s(out, L"%d", minVal);
+        WritePrivateProfileStringW(section, key, out, iniPath);
+    }
+}
+
+static void ClampIniFloatMax(const wchar_t* iniPath, const wchar_t* section, const wchar_t* key,
+                             double triggerThreshold, const wchar_t* newValueStr) {
+    wchar_t buf[64] = {};
+    DWORD len = GetPrivateProfileStringW(section, key, L"", buf, 64, iniPath);
+    if (len > 0) {
+        double cur = _wtof(buf);
+        if (cur > triggerThreshold) {
+            WritePrivateProfileStringW(section, key, newValueStr, iniPath);
+        }
+    }
+}
+
+static bool ContainsCaseInsensitiveW(const wchar_t* haystack, const wchar_t* needle) {
+    if (!haystack || !needle || !*needle) return false;
+    size_t nLen = wcslen(needle);
+    for (const wchar_t* p = haystack; *p; ++p) {
+        if (_wcsnicmp(p, needle, nLen) == 0) return true;
+    }
+    return false;
+}
+
+static bool DetectHandheldOrAPU(const wchar_t* prefsIniPath) {
+    wchar_t gpuName[256] = {};
+    GetPrivateProfileStringW(L"Display", L"sD3DDevice", L"", gpuName, 256, prefsIniPath);
+    if (gpuName[0] == L'\0') {
+        GetPrivateProfileStringW(L"Launcher", L"sD3DDevice", L"", gpuName, 256, prefsIniPath);
+    }
+    if (gpuName[0] == L'\0') return false;
+
+    static const wchar_t* kApuTokens[] = {
+        L"VanGogh", L"Aerith", L"Sephiroth", L"Steam Deck",
+        L"Rembrandt", L"Phoenix", L"Hawk Point", L"Strix",
+        L"Z2 Go", L"Z2", L"Z1",
+        L"680M", L"760M", L"780M", L"840M", L"860M", L"880M", L"890M",
+        L"Vega", L"Radeon(TM) Graphics", L"AMD Radeon Graphics",
+        L"Intel(R) Iris", L"Intel(R) UHD", L"Intel(R) Arc(TM) Graphics"
+    };
+
+    for (const wchar_t* tok : kApuTokens) {
+        if (ContainsCaseInsensitiveW(gpuName, tok)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void AutoOptimizeFallout4INIs() {
+    if (!g_cfg.autoOptimizeINI || !IsFallout4HostProcess()) return;
+
+    wchar_t userProfile[MAX_PATH] = {};
+    if (GetEnvironmentVariableW(L"USERPROFILE", userProfile, MAX_PATH) == 0) return;
+
+    wchar_t fo4Ini[MAX_PATH] = {};
+    wchar_t prefsIni[MAX_PATH] = {};
+    swprintf_s(fo4Ini,   L"%s\\Documents\\My Games\\Fallout4\\Fallout4.ini", userProfile);
+    swprintf_s(prefsIni, L"%s\\Documents\\My Games\\Fallout4\\Fallout4Prefs.ini", userProfile);
+
+    const bool isHandheld = FileExistsW(prefsIni) ? DetectHandheldOrAPU(prefsIni) : false;
+
+    if (FileExistsW(fo4Ini)) {
+        wchar_t bakPath[MAX_PATH] = {};
+        swprintf_s(bakPath, L"%s.orig.bak", fo4Ini);
+        if (!FileExistsW(bakPath)) CopyFileW(fo4Ini, bakPath, TRUE);
+
+        if (g_cfg.unlockFPS) {
+            WritePrivateProfileStringW(L"Display", L"iPresentInterval", L"0", fo4Ini);
+            // Match Havok timestep to target framerate (default 120 FPS = 0.0083)
+            const wchar_t* fMaxTime = (g_cfg.maxFPS >= 140 || g_cfg.maxFPS == 0) ? L"0.0069" : L"0.0083";
+            const wchar_t* fMaxTimeComplex = (g_cfg.maxFPS >= 140 || g_cfg.maxFPS == 0) ? L"0.0138" : L"0.0166";
+            WritePrivateProfileStringW(L"HAVOK", L"fMaxTime", fMaxTime, fo4Ini);
+            WritePrivateProfileStringW(L"HAVOK", L"fMaxTimeComplex", fMaxTimeComplex, fo4Ini);
+            WritePrivateProfileStringW(L"HAVOK", L"uMaxNumPhysicsStepsPerUpdate", L"3", fo4Ini);
+        }
+
+        // Enable Creation Engine multi-threaded CPU subsystems (zero visual loss)
+        WritePrivateProfileStringW(L"General", L"bUseThreadedParticleSystem", L"1", fo4Ini);
+        WritePrivateProfileStringW(L"General", L"bUseThreadedBlood",          L"1", fo4Ini);
+        WritePrivateProfileStringW(L"General", L"bUseThreadedMorpher",        L"1", fo4Ini);
+        WritePrivateProfileStringW(L"General", L"bUseThreadedTempEffects",    L"1", fo4Ini);
+        WritePrivateProfileStringW(L"General", L"bUseThreadedTextures",       L"1", fo4Ini);
+        WritePrivateProfileStringW(L"General", L"bUseThreadedMeshes",         L"1", fo4Ini);
+        WritePrivateProfileStringW(L"General", L"bUseThreadedLOD",            L"1", fo4Ini);
+        WritePrivateProfileStringW(L"BackgroundLoad", L"bUseMultiThreadedFaceGen", L"1", fo4Ini);
+        WritePrivateProfileStringW(L"BackgroundLoad", L"bUseMultiThreadedTrees",   L"1", fo4Ini);
+        WritePrivateProfileStringW(L"BackgroundLoad", L"bBackgroundLoadLipFiles",  L"1", fo4Ini);
+
+        // Grass overdraw optimization (vanilla is 20 -> huge fillrate & RAM savings with lush visuals)
+        ClampIniIntMin(fo4Ini, L"Grass", L"iMinGrassSize", isHandheld ? 65 : 50);
+    }
+
+    if (FileExistsW(prefsIni)) {
+        wchar_t bakPath[MAX_PATH] = {};
+        swprintf_s(bakPath, L"%s.orig.bak", prefsIni);
+        if (!FileExistsW(bakPath)) CopyFileW(prefsIni, bakPath, TRUE);
+
+        if (g_cfg.unlockFPS) {
+            WritePrivateProfileStringW(L"Display", L"iPresentInterval", L"0", prefsIni);
+        }
+
+        // Eliminate artificial camera frame-smoothing micro-stutter
+        WritePrivateProfileStringW(L"Display", L"bForceIgnoreSmoothness", L"1", prefsIni);
+
+        // Critical RTX 2000/3000/4000 crash fix: disable NVIDIA Flex Weapon Debris CTD
+        WritePrivateProfileStringW(L"NVFlex", L"bNVFlexEnable", L"0", prefsIni);
+
+        // Fix infinite mesh LOD fade distances (999999.0 kills downtown Boston CPU draw calls)
+        ClampIniFloatMax(prefsIni, L"Display", L"fMeshLODLevel1FadeDist", 10000.0, L"3500.0000");
+        ClampIniFloatMax(prefsIni, L"Display", L"fMeshLODLevel2FadeDist", 10000.0, L"2000.0000");
+
+        if (isHandheld) {
+            // Balanced handheld/APU profile (Legion Go S Z2 Go / 680M, Steam Deck, ROG Ally)
+            ClampIniIntMax(prefsIni,   L"Display",        L"iShadowMapResolution",       1024);
+            ClampIniFloatMax(prefsIni, L"Display",        L"fDirShadowDistance",         3000.0, L"3000.0000");
+            ClampIniFloatMax(prefsIni, L"Display",        L"fShadowDistance",            3000.0, L"3000.0000");
+            ClampIniIntMax(prefsIni,   L"Display",        L"iMaxFocusShadows",           2);
+            ClampIniIntMax(prefsIni,   L"Display",        L"iVolumetricLightingQuality", 0);
+            WritePrivateProfileStringW(L"Display",        L"bPrecipitationOcclusion",    L"0", prefsIni);
+            WritePrivateProfileStringW(L"Display",        L"bEnableRainOcclusion",       L"0", prefsIni);
+            WritePrivateProfileStringW(L"LightingShader", L"bScreenSpaceReflections",    L"0", prefsIni);
+            WritePrivateProfileStringW(L"NVHBAO",         L"bEnable",                    L"0", prefsIni);
+            ClampIniIntMax(prefsIni,   L"Display",        L"iMaxDecalsPerFrame",         40);
+            ClampIniIntMax(prefsIni,   L"Display",        L"iMaxSkinDecalsPerFrame",     12);
+            ClampIniIntMax(prefsIni,   L"Particles",      L"iMaxDesired",                450);
+            ClampIniFloatMax(prefsIni, L"LOD",            L"fLODFadeOutMultObjects",     10.0, L"9.0000");
+        } else {
+            // High-visuals / high-FPS Desktop GPU profile
+            ClampIniIntMax(prefsIni,   L"Display",   L"iShadowMapResolution",       2048);
+            ClampIniFloatMax(prefsIni, L"Display",   L"fDirShadowDistance",         7000.0, L"7000.0000");
+            ClampIniFloatMax(prefsIni, L"Display",   L"fShadowDistance",            7000.0, L"7000.0000");
+            ClampIniIntMax(prefsIni,   L"Display",   L"iVolumetricLightingQuality", 1);
+            ClampIniFloatMax(prefsIni, L"LOD",       L"fLODFadeOutMultObjects",     15.0, L"12.0000");
+        }
+
+        LogMsg("AutoOptimizeFallout4INIs completed (profile=%s)", isHandheld ? "Handheld/APU" : "Desktop GPU");
+    }
+}
+
+static BOOL CALLBACK InitRealDXGIOnce(PINIT_ONCE, PVOID, PVOID*) {
+    wchar_t sysDir[MAX_PATH] = {};
+    if (GetSystemDirectoryW(sysDir, MAX_PATH) > 0) {
+        wchar_t dllPath[MAX_PATH] = {};
+        swprintf_s(dllPath, L"%s\\dxgi.dll", sysDir);
+        g_realDXGI = LoadLibraryW(dllPath);
+    }
+    return TRUE;
+}
+
+static HMODULE GetRealDXGI() {
+    InitOnceExecuteOnce(&g_dxgiInitOnce, InitRealDXGIOnce, nullptr, nullptr);
+    return g_realDXGI;
+}
+
+static bool QuerySystemTearingSupport() {
+    if (!g_cfg.allowTearing) return false;
+    HMODULE hReal = GetRealDXGI();
+    if (!hReal) return false;
+    using CreateF1Fn = HRESULT(WINAPI*)(REFIID, void**);
+    auto fn = reinterpret_cast<CreateF1Fn>(GetProcAddress(hReal, "CreateDXGIFactory1"));
+    if (!fn) return false;
+    IDXGIFactory5* f5 = nullptr;
+    if (SUCCEEDED(fn(__uuidof(IDXGIFactory5), reinterpret_cast<void**>(&f5))) && f5) {
+        BOOL allow = FALSE;
+        HRESULT hr = f5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allow, sizeof(allow));
+        f5->Release();
+        return SUCCEEDED(hr) && allow == TRUE;
+    }
+    return false;
+}
+
+static IDXGIAdapter1* PickHighPerformanceAdapter() {
+    if (!g_cfg.preferHighPerfGPU) return nullptr;
+    HMODULE hReal = GetRealDXGI();
+    if (!hReal) return nullptr;
+    using CreateF1Fn = HRESULT(WINAPI*)(REFIID, void**);
+    auto fn = reinterpret_cast<CreateF1Fn>(GetProcAddress(hReal, "CreateDXGIFactory1"));
+    if (!fn) return nullptr;
+
+    IDXGIFactory6* f6 = nullptr;
+    if (SUCCEEDED(fn(__uuidof(IDXGIFactory6), reinterpret_cast<void**>(&f6))) && f6) {
+        IDXGIAdapter1* adapter = nullptr;
+        HRESULT hr = f6->EnumAdapterByGpuPreference(
+            0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+            __uuidof(IDXGIAdapter1), reinterpret_cast<void**>(&adapter));
+        f6->Release();
+        if (SUCCEEDED(hr) && adapter) {
+            DXGI_ADAPTER_DESC1 desc{};
+            if (SUCCEEDED(adapter->GetDesc1(&desc))) {
+                if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
+                    LogMsg("Selected High-Performance GPU (VRAM=%llu MB)",
+                           static_cast<unsigned long long>(desc.DedicatedVideoMemory / (1024ull * 1024ull)));
+                    return adapter;
+                }
+            }
+            adapter->Release();
+        }
+    }
+    return nullptr;
+}
+
+static bool CheckTearingSupport(IUnknown* factoryObj) {
+    if (!g_cfg.allowTearing || !factoryObj) return false;
+    IDXGIFactory5* f5 = nullptr;
+    if (SUCCEEDED(factoryObj->QueryInterface(__uuidof(IDXGIFactory5), reinterpret_cast<void**>(&f5))) && f5) {
+        BOOL allowTearing = FALSE;
+        HRESULT hr = f5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allowTearing, sizeof(allowTearing));
+        f5->Release();
+        return SUCCEEDED(hr) && allowTearing == TRUE;
+    }
+    return false;
+}
+
+static void ApplyGPUDeviceOptimizations(IUnknown* deviceObj) {
+    if (!deviceObj) return;
+    IDXGIDevice1* dxgiDev = nullptr;
+    if (SUCCEEDED(deviceObj->QueryInterface(__uuidof(IDXGIDevice1), reinterpret_cast<void**>(&dxgiDev))) && dxgiDev) {
+        if (g_cfg.maxFrameLatency > 0) {
+            UINT latency = static_cast<UINT>(g_cfg.maxFrameLatency);
+            if (latency > 16) latency = 16;
+            dxgiDev->SetMaximumFrameLatency(latency);
+            LogMsg("Applied IDXGIDevice1::SetMaximumFrameLatency(%u)", latency);
+        }
+        if (g_cfg.boostGPUPriority) {
+            HRESULT hr = dxgiDev->SetGPUThreadPriority(5);
+            LogMsg("SetGPUThreadPriority(5) -> 0x%08X", static_cast<unsigned>(hr));
+        }
+        dxgiDev->Release();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// High-Precision Hybrid Frame Limiter (active when MaxFPS > 0)
+// ---------------------------------------------------------------------------
+class FrameLimiter {
+public:
+    FrameLimiter() {
+        QueryPerformanceFrequency(&freq_);
+    }
+
+    void Wait(int maxFPS) {
+        if (maxFPS <= 0 || freq_.QuadPart <= 0) return;
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        if (!initialized_) {
+            last_ = now;
+            initialized_ = true;
+            return;
+        }
+        const double targetTicks = static_cast<double>(freq_.QuadPart) / static_cast<double>(maxFPS);
+        double elapsed = static_cast<double>(now.QuadPart - last_.QuadPart);
+        if (elapsed < targetTicks) {
+            double remainingMs = ((targetTicks - elapsed) * 1000.0) / static_cast<double>(freq_.QuadPart);
+            if (remainingMs > 2.0) {
+                Sleep(static_cast<DWORD>(remainingMs - 1.5));
+            }
+            do {
+                QueryPerformanceCounter(&now);
+                elapsed = static_cast<double>(now.QuadPart - last_.QuadPart);
+            } while (elapsed < targetTicks);
+        }
+        last_ = now;
+    }
+
+private:
+    LARGE_INTEGER freq_{};
+    LARGE_INTEGER last_{};
+    bool initialized_ = false;
+};
+
+// ---------------------------------------------------------------------------
+// Proxy IDXGISwapChain1 (zero per-frame GetFullscreenState mutex overhead)
+// ---------------------------------------------------------------------------
+class ProxyIDXGISwapChain1 : public IDXGISwapChain1 {
+public:
+    ProxyIDXGISwapChain1(IDXGISwapChain1* real, bool tearingEnabled, bool initiallyWindowed)
+        : real_(real), tearingEnabled_(tearingEnabled), isFullscreen_(!initiallyWindowed) {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override {
+        if (!ppvObject) return E_POINTER;
+        if (riid == __uuidof(IUnknown) ||
+            riid == __uuidof(IDXGIObject) ||
+            riid == __uuidof(IDXGIDeviceSubObject) ||
+            riid == __uuidof(IDXGISwapChain) ||
+            riid == __uuidof(IDXGISwapChain1)) {
+            *ppvObject = static_cast<IDXGISwapChain1*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return real_->QueryInterface(riid, ppvObject);
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return real_->AddRef(); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG ref = real_->Release();
+        if (ref == 0) delete this;
+        return ref;
+    }
+
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID Name, UINT DataSize, const void* pData) override { return real_->SetPrivateData(Name, DataSize, pData); }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID Name, const IUnknown* pUnknown) override { return real_->SetPrivateDataInterface(Name, pUnknown); }
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID Name, UINT* pDataSize, void* pData) override { return real_->GetPrivateData(Name, pDataSize, pData); }
+    HRESULT STDMETHODCALLTYPE GetParent(REFIID riid, void** ppParent) override { return real_->GetParent(riid, ppParent); }
+    HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void** ppDevice) override { return real_->GetDevice(riid, ppDevice); }
+
+    HRESULT STDMETHODCALLTYPE Present(UINT SyncInterval, UINT Flags) override {
+        if ((Flags & DXGI_PRESENT_TEST) == 0 && g_cfg.unlockFPS) {
+            SyncInterval = 0;
+            if (tearingEnabled_ && !isFullscreen_) {
+                Flags |= DXGI_PRESENT_ALLOW_TEARING;
+            }
+        }
+        if (!loggedFirstPresent_) {
+            loggedFirstPresent_ = true;
+            LogMsg("First Present intercepted: SyncInterval=%u Flags=0x%X Tearing=%d Fullscreen=%d MaxFPS=%d",
+                   SyncInterval, Flags, tearingEnabled_, isFullscreen_, g_cfg.maxFPS);
+        }
+        HRESULT hr = real_->Present(SyncInterval, Flags);
+        if ((Flags & DXGI_PRESENT_TEST) == 0 && g_cfg.maxFPS > 0) {
+            limiter_.Wait(g_cfg.maxFPS);
+        }
+        return hr;
+    }
+
+    HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL Fullscreen, IDXGIOutput* pTarget) override {
+        HRESULT hr = real_->SetFullscreenState(Fullscreen, pTarget);
+        if (SUCCEEDED(hr)) {
+            isFullscreen_ = (Fullscreen != FALSE);
+        }
+        return hr;
+    }
+
+    HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT BufferCount, UINT Width, UINT Height,
+                                            DXGI_FORMAT NewFormat, UINT SwapChainFlags) override {
+        if (tearingEnabled_) {
+            SwapChainFlags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+        }
+        HRESULT hr = real_->ResizeBuffers(BufferCount, Width, Height, NewFormat, SwapChainFlags);
+        BOOL fs = FALSE;
+        if (SUCCEEDED(real_->GetFullscreenState(&fs, nullptr))) {
+            isFullscreen_ = (fs != FALSE);
+        }
+        return hr;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetBuffer(UINT Buffer, REFIID riid, void** ppSurface) override { return real_->GetBuffer(Buffer, riid, ppSurface); }
+    HRESULT STDMETHODCALLTYPE GetFullscreenState(BOOL* pFullscreen, IDXGIOutput** ppTarget) override { return real_->GetFullscreenState(pFullscreen, ppTarget); }
+    HRESULT STDMETHODCALLTYPE GetDesc(DXGI_SWAP_CHAIN_DESC* pDesc) override { return real_->GetDesc(pDesc); }
+    HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC* pNewTargetParameters) override { return real_->ResizeTarget(pNewTargetParameters); }
+    HRESULT STDMETHODCALLTYPE GetContainingOutput(IDXGIOutput** ppOutput) override { return real_->GetContainingOutput(ppOutput); }
+    HRESULT STDMETHODCALLTYPE GetFrameStatistics(DXGI_FRAME_STATISTICS* pStats) override { return real_->GetFrameStatistics(pStats); }
+    HRESULT STDMETHODCALLTYPE GetLastPresentCount(UINT* pLastPresentCount) override { return real_->GetLastPresentCount(pLastPresentCount); }
+
+    HRESULT STDMETHODCALLTYPE GetDesc1(DXGI_SWAP_CHAIN_DESC1* pDesc) override { return real_->GetDesc1(pDesc); }
+    HRESULT STDMETHODCALLTYPE GetFullscreenDesc(DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pDesc) override { return real_->GetFullscreenDesc(pDesc); }
+    HRESULT STDMETHODCALLTYPE GetHwnd(HWND* pHwnd) override { return real_->GetHwnd(pHwnd); }
+    HRESULT STDMETHODCALLTYPE GetCoreWindow(REFIID refiid, void** ppUnk) override { return real_->GetCoreWindow(refiid, ppUnk); }
+    HRESULT STDMETHODCALLTYPE Present1(UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS* pPresentParameters) override {
+        if ((PresentFlags & DXGI_PRESENT_TEST) == 0 && g_cfg.unlockFPS) {
+            SyncInterval = 0;
+            if (tearingEnabled_ && !isFullscreen_) {
+                PresentFlags |= DXGI_PRESENT_ALLOW_TEARING;
+            }
+        }
+        HRESULT hr = real_->Present1(SyncInterval, PresentFlags, pPresentParameters);
+        if ((PresentFlags & DXGI_PRESENT_TEST) == 0 && g_cfg.maxFPS > 0) {
+            limiter_.Wait(g_cfg.maxFPS);
+        }
+        return hr;
+    }
+    BOOL    STDMETHODCALLTYPE IsTemporaryMonoSupported() override { return real_->IsTemporaryMonoSupported(); }
+    HRESULT STDMETHODCALLTYPE GetRestrictToOutput(IDXGIOutput** ppRestrictToOutput) override { return real_->GetRestrictToOutput(ppRestrictToOutput); }
+    HRESULT STDMETHODCALLTYPE SetBackgroundColor(const DXGI_RGBA* pColor) override { return real_->SetBackgroundColor(pColor); }
+    HRESULT STDMETHODCALLTYPE GetBackgroundColor(DXGI_RGBA* pColor) override { return real_->GetBackgroundColor(pColor); }
+    HRESULT STDMETHODCALLTYPE SetRotation(DXGI_MODE_ROTATION Rotation) override { return real_->SetRotation(Rotation); }
+    HRESULT STDMETHODCALLTYPE GetRotation(DXGI_MODE_ROTATION* pRotation) override { return real_->GetRotation(pRotation); }
+
+private:
+    IDXGISwapChain1* real_;
+    bool tearingEnabled_;
+    bool isFullscreen_;
+    bool loggedFirstPresent_ = false;
+    FrameLimiter limiter_;
+};
+
+// ---------------------------------------------------------------------------
+// Direct IAT Hook for D3D11CreateDeviceAndSwapChain in Main Executable
+// ---------------------------------------------------------------------------
+static HRESULT WINAPI Hooked_D3D11CreateDeviceAndSwapChain(
+    IDXGIAdapter* pAdapter,
+    D3D_DRIVER_TYPE DriverType,
+    HMODULE Software,
+    UINT Flags,
+    const D3D_FEATURE_LEVEL* pFeatureLevels,
+    UINT FeatureLevels,
+    UINT SDKVersion,
+    const DXGI_SWAP_CHAIN_DESC* pSwapChainDesc,
+    IDXGISwapChain** ppSwapChain,
+    ID3D11Device** ppDevice,
+    D3D_FEATURE_LEVEL* pFeatureLevel,
+    ID3D11DeviceContext** ppImmediateContext)
+{
+    if (!g_origD3D11CreateDeviceAndSwapChain) return E_FAIL;
+
+    IDXGIAdapter1* preferredAdapter = nullptr;
+    IDXGIAdapter* adapterToUse = pAdapter;
+    D3D_DRIVER_TYPE driverToUse = DriverType;
+
+    if (pAdapter == nullptr && DriverType == D3D_DRIVER_TYPE_HARDWARE) {
+        preferredAdapter = PickHighPerformanceAdapter();
+        if (preferredAdapter) {
+            adapterToUse = preferredAdapter;
+            driverToUse = D3D_DRIVER_TYPE_UNKNOWN;
+        }
+    }
+
+    DXGI_SWAP_CHAIN_DESC patched{};
+    const DXGI_SWAP_CHAIN_DESC* descToUse = pSwapChainDesc;
+    bool usingTearing = false;
+
+    if (pSwapChainDesc) {
+        patched = *pSwapChainDesc;
+        if (g_cfg.forceFlipModel && patched.SampleDesc.Count <= 1) {
+            if (patched.SwapEffect == DXGI_SWAP_EFFECT_DISCARD ||
+                patched.SwapEffect == DXGI_SWAP_EFFECT_SEQUENTIAL) {
+                patched.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+                if (patched.BufferCount < 3) {
+                    patched.BufferCount = 3;
+                }
+                if (QuerySystemTearingSupport()) {
+                    patched.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+                    usingTearing = true;
+                }
+                descToUse = &patched;
+            }
+        }
+    }
+
+    IDXGISwapChain* realSC = nullptr;
+    ID3D11Device* createdDev = nullptr;
+
+    HRESULT hr = g_origD3D11CreateDeviceAndSwapChain(
+        adapterToUse, driverToUse, Software, Flags,
+        pFeatureLevels, FeatureLevels, SDKVersion,
+        descToUse, ppSwapChain ? &realSC : nullptr,
+        ppDevice ? &createdDev : nullptr,
+        pFeatureLevel, ppImmediateContext);
+
+    if (FAILED(hr)) {
+        LogMsg("IAT D3D11CreateDeviceAndSwapChain optimized call failed (0x%08X), falling back", static_cast<unsigned>(hr));
+        usingTearing = pSwapChainDesc ? ((pSwapChainDesc->Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0) : false;
+        hr = g_origD3D11CreateDeviceAndSwapChain(
+            pAdapter, DriverType, Software, Flags,
+            pFeatureLevels, FeatureLevels, SDKVersion,
+            pSwapChainDesc, ppSwapChain ? &realSC : nullptr,
+            ppDevice ? &createdDev : nullptr,
+            pFeatureLevel, ppImmediateContext);
+    } else if (descToUse) {
+        LogMsg("IAT D3D11CreateDeviceAndSwapChain succeeded: %ux%u Windowed=%d SwapEffect=%u Buffers=%u Tearing=%d",
+               descToUse->BufferDesc.Width, descToUse->BufferDesc.Height, descToUse->Windowed,
+               static_cast<unsigned>(descToUse->SwapEffect), descToUse->BufferCount, usingTearing);
+    }
+
+    if (preferredAdapter) {
+        preferredAdapter->Release();
+    }
+
+    if (SUCCEEDED(hr)) {
+        if (createdDev) {
+            ApplyGPUDeviceOptimizations(createdDev);
+            if (ppDevice) *ppDevice = createdDev;
+        }
+        if (realSC && ppSwapChain) {
+            bool windowed = pSwapChainDesc ? (pSwapChainDesc->Windowed != FALSE) : true;
+            IDXGISwapChain1* sc1 = nullptr;
+            if (SUCCEEDED(realSC->QueryInterface(__uuidof(IDXGISwapChain1), reinterpret_cast<void**>(&sc1))) && sc1) {
+                realSC->Release();
+                *ppSwapChain = new ProxyIDXGISwapChain1(sc1, usingTearing, windowed);
+            } else {
+                *ppSwapChain = realSC;
+            }
+        }
+    }
+    return hr;
+}
+
+static bool InstallD3D11IATHook() {
+    HMODULE hExe = GetModuleHandleW(nullptr);
+    if (!hExe) return false;
+
+    auto base = reinterpret_cast<uint8_t*>(hExe);
+    auto dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+    auto nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+
+    auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (dir.VirtualAddress == 0 || dir.Size == 0) return false;
+
+    auto imp = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress);
+    for (; imp->Name != 0; ++imp) {
+        const char* dllName = reinterpret_cast<const char*>(base + imp->Name);
+        if (_stricmp(dllName, "d3d11.dll") != 0) continue;
+
+        auto origThunk = reinterpret_cast<IMAGE_THUNK_DATA*>(base + imp->OriginalFirstThunk);
+        auto iatThunk  = reinterpret_cast<IMAGE_THUNK_DATA*>(base + imp->FirstThunk);
+        if (!imp->OriginalFirstThunk) continue;
+
+        for (; origThunk->u1.AddressOfData != 0; ++origThunk, ++iatThunk) {
+            if (IMAGE_SNAP_BY_ORDINAL(origThunk->u1.Ordinal)) continue;
+            auto importByName = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + origThunk->u1.AddressOfData);
+            if (strcmp(importByName->Name, "D3D11CreateDeviceAndSwapChain") == 0) {
+                DWORD oldProtect = 0;
+                if (VirtualProtect(&iatThunk->u1.Function, sizeof(void*), PAGE_READWRITE, &oldProtect)) {
+                    g_origD3D11CreateDeviceAndSwapChain =
+                        reinterpret_cast<PFN_D3D11CreateDeviceAndSwapChain>(iatThunk->u1.Function);
+                    iatThunk->u1.Function = reinterpret_cast<ULONG_PTR>(&Hooked_D3D11CreateDeviceAndSwapChain);
+                    VirtualProtect(&iatThunk->u1.Function, sizeof(void*), oldProtect, &oldProtect);
+                    LogMsg("IAT hook installed on main executable d3d11.dll!D3D11CreateDeviceAndSwapChain");
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Proxy IDXGIFactory2 (backup wrapper for CreateDXGIFactory/1/2)
+// ---------------------------------------------------------------------------
+class ProxyIDXGIFactory2 : public IDXGIFactory2 {
+public:
+    explicit ProxyIDXGIFactory2(IDXGIFactory2* real)
+        : real_(real), tearingSupported_(CheckTearingSupport(real)) {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override {
+        if (!ppvObject) return E_POINTER;
+        if (riid == __uuidof(IUnknown) ||
+            riid == __uuidof(IDXGIObject) ||
+            riid == __uuidof(IDXGIFactory) ||
+            riid == __uuidof(IDXGIFactory1) ||
+            riid == __uuidof(IDXGIFactory2)) {
+            *ppvObject = static_cast<IDXGIFactory2*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return real_->QueryInterface(riid, ppvObject);
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return real_->AddRef(); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG ref = real_->Release();
+        if (ref == 0) delete this;
+        return ref;
+    }
+
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID Name, UINT DataSize, const void* pData) override { return real_->SetPrivateData(Name, DataSize, pData); }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID Name, const IUnknown* pUnknown) override { return real_->SetPrivateDataInterface(Name, pUnknown); }
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID Name, UINT* pDataSize, void* pData) override { return real_->GetPrivateData(Name, pDataSize, pData); }
+    HRESULT STDMETHODCALLTYPE GetParent(REFIID riid, void** ppParent) override { return real_->GetParent(riid, ppParent); }
+
+    HRESULT STDMETHODCALLTYPE CreateSwapChain(IUnknown* pDevice, DXGI_SWAP_CHAIN_DESC* pDesc, IDXGISwapChain** ppSwapChain) override {
+        if (!pDesc || !ppSwapChain) return real_->CreateSwapChain(pDevice, pDesc, ppSwapChain);
+        ApplyGPUDeviceOptimizations(pDevice);
+
+        DXGI_SWAP_CHAIN_DESC patched = *pDesc;
+        bool usingTearing = false;
+        if (g_cfg.forceFlipModel && patched.SampleDesc.Count <= 1) {
+            if (patched.SwapEffect == DXGI_SWAP_EFFECT_DISCARD ||
+                patched.SwapEffect == DXGI_SWAP_EFFECT_SEQUENTIAL) {
+                patched.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+                if (patched.BufferCount < 3) patched.BufferCount = 3;
+                if (tearingSupported_) {
+                    patched.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+                    usingTearing = true;
+                }
+            }
+        }
+
+        IDXGISwapChain* realSC = nullptr;
+        HRESULT hr = real_->CreateSwapChain(pDevice, &patched, &realSC);
+        if (FAILED(hr)) {
+            usingTearing = (pDesc->Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0;
+            hr = real_->CreateSwapChain(pDevice, pDesc, &realSC);
+        }
+        if (SUCCEEDED(hr) && realSC) {
+            IDXGISwapChain1* sc1 = nullptr;
+            if (SUCCEEDED(realSC->QueryInterface(__uuidof(IDXGISwapChain1), reinterpret_cast<void**>(&sc1))) && sc1) {
+                realSC->Release();
+                *ppSwapChain = new ProxyIDXGISwapChain1(sc1, usingTearing, pDesc->Windowed != FALSE);
+            } else {
+                *ppSwapChain = realSC;
+            }
+        }
+        return hr;
+    }
+
+    HRESULT STDMETHODCALLTYPE CreateSwapChainForHwnd(IUnknown* pDevice, HWND hWnd,
+                                                     const DXGI_SWAP_CHAIN_DESC1* pDesc,
+                                                     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc,
+                                                     IDXGIOutput* pRestrictToOutput,
+                                                     IDXGISwapChain1** ppSwapChain) override {
+        if (!pDesc || !ppSwapChain) return real_->CreateSwapChainForHwnd(pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
+        ApplyGPUDeviceOptimizations(pDevice);
+
+        DXGI_SWAP_CHAIN_DESC1 patched = *pDesc;
+        bool usingTearing = (patched.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0;
+        if (g_cfg.forceFlipModel && patched.SampleDesc.Count <= 1) {
+            if (patched.SwapEffect == DXGI_SWAP_EFFECT_DISCARD ||
+                patched.SwapEffect == DXGI_SWAP_EFFECT_SEQUENTIAL) {
+                patched.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+                if (patched.BufferCount < 3) patched.BufferCount = 3;
+            }
+            if (tearingSupported_ &&
+                (patched.SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD ||
+                 patched.SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL)) {
+                patched.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+                usingTearing = true;
+            }
+        }
+
+        IDXGISwapChain1* realSC1 = nullptr;
+        HRESULT hr = real_->CreateSwapChainForHwnd(pDevice, hWnd, &patched, pFullscreenDesc, pRestrictToOutput, &realSC1);
+        if (FAILED(hr)) {
+            usingTearing = (pDesc->Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0;
+            hr = real_->CreateSwapChainForHwnd(pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, &realSC1);
+        }
+        if (SUCCEEDED(hr) && realSC1) {
+            bool windowed = pFullscreenDesc ? (pFullscreenDesc->Windowed != FALSE) : true;
+            *ppSwapChain = new ProxyIDXGISwapChain1(realSC1, usingTearing, windowed);
+        }
+        return hr;
+    }
+
+    HRESULT STDMETHODCALLTYPE EnumAdapters(UINT Adapter, IDXGIAdapter** ppAdapter) override { return real_->EnumAdapters(Adapter, ppAdapter); }
+    HRESULT STDMETHODCALLTYPE MakeWindowAssociation(HWND WindowHandle, UINT Flags) override { return real_->MakeWindowAssociation(WindowHandle, Flags); }
+    HRESULT STDMETHODCALLTYPE GetWindowAssociation(HWND* pWindowHandle) override { return real_->GetWindowAssociation(pWindowHandle); }
+    HRESULT STDMETHODCALLTYPE CreateSoftwareAdapter(HMODULE Module, IDXGIAdapter** ppAdapter) override { return real_->CreateSoftwareAdapter(Module, ppAdapter); }
+    HRESULT STDMETHODCALLTYPE EnumAdapters1(UINT Adapter, IDXGIAdapter1** ppAdapter) override { return real_->EnumAdapters1(Adapter, ppAdapter); }
+    BOOL    STDMETHODCALLTYPE IsCurrent() override { return real_->IsCurrent(); }
+    BOOL    STDMETHODCALLTYPE IsWindowedStereoEnabled() override { return real_->IsWindowedStereoEnabled(); }
+    HRESULT STDMETHODCALLTYPE CreateSwapChainForCoreWindow(IUnknown* pDevice, IUnknown* pWindow, const DXGI_SWAP_CHAIN_DESC1* pDesc, IDXGIOutput* pRestrictToOutput, IDXGISwapChain1** ppSwapChain) override { return real_->CreateSwapChainForCoreWindow(pDevice, pWindow, pDesc, pRestrictToOutput, ppSwapChain); }
+    HRESULT STDMETHODCALLTYPE GetSharedResourceAdapterLuid(HANDLE hResource, LUID* pLuid) override { return real_->GetSharedResourceAdapterLuid(hResource, pLuid); }
+    HRESULT STDMETHODCALLTYPE RegisterStereoStatusWindow(HWND WindowHandle, UINT wMsg, DWORD* pdwCookie) override { return real_->RegisterStereoStatusWindow(WindowHandle, wMsg, pdwCookie); }
+    HRESULT STDMETHODCALLTYPE RegisterStereoStatusEvent(HANDLE hEvent, DWORD* pdwCookie) override { return real_->RegisterStereoStatusEvent(hEvent, pdwCookie); }
+    void    STDMETHODCALLTYPE UnregisterStereoStatus(DWORD dwCookie) override { real_->UnregisterStereoStatus(dwCookie); }
+    HRESULT STDMETHODCALLTYPE RegisterOcclusionStatusWindow(HWND WindowHandle, UINT wMsg, DWORD* pdwCookie) override { return real_->RegisterOcclusionStatusWindow(WindowHandle, wMsg, pdwCookie); }
+    HRESULT STDMETHODCALLTYPE RegisterOcclusionStatusEvent(HANDLE hEvent, DWORD* pdwCookie) override { return real_->RegisterOcclusionStatusEvent(hEvent, pdwCookie); }
+    void    STDMETHODCALLTYPE UnregisterOcclusionStatus(DWORD dwCookie) override { real_->UnregisterOcclusionStatus(dwCookie); }
+    HRESULT STDMETHODCALLTYPE CreateSwapChainForComposition(IUnknown* pDevice, const DXGI_SWAP_CHAIN_DESC1* pDesc, IDXGIOutput* pRestrictToOutput, IDXGISwapChain1** ppSwapChain) override { return real_->CreateSwapChainForComposition(pDevice, pDesc, pRestrictToOutput, ppSwapChain); }
+
+private:
+    IDXGIFactory2* real_;
+    bool tearingSupported_;
+};
+
+static HRESULT WrapFactoryIfSupported(REFIID riid, void** ppFactory) {
+    if (!ppFactory || !*ppFactory) return S_OK;
+    if (riid == __uuidof(IDXGIFactory) ||
+        riid == __uuidof(IDXGIFactory1) ||
+        riid == __uuidof(IDXGIFactory2)) {
+        IUnknown* unk = static_cast<IUnknown*>(*ppFactory);
+        IDXGIFactory2* f2 = nullptr;
+        if (SUCCEEDED(unk->QueryInterface(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(&f2))) && f2) {
+            unk->Release();
+            *ppFactory = new ProxyIDXGIFactory2(f2);
+        }
+    }
+    return S_OK;
+}
+
+// ---------------------------------------------------------------------------
+// Exported dxgi.dll Functions
+// ---------------------------------------------------------------------------
+extern "C" {
+
+HRESULT WINAPI CreateDXGIFactory(REFIID riid, void** ppFactory) {
+    HMODULE hReal = GetRealDXGI();
+    if (!hReal) return E_FAIL;
+    using Fn = HRESULT(WINAPI*)(REFIID, void**);
+    auto fn = reinterpret_cast<Fn>(GetProcAddress(hReal, "CreateDXGIFactory"));
+    if (!fn) return E_FAIL;
+    HRESULT hr = fn(riid, ppFactory);
+    if (SUCCEEDED(hr)) WrapFactoryIfSupported(riid, ppFactory);
+    return hr;
+}
+
+HRESULT WINAPI CreateDXGIFactory1(REFIID riid, void** ppFactory) {
+    HMODULE hReal = GetRealDXGI();
+    if (!hReal) return E_FAIL;
+    using Fn = HRESULT(WINAPI*)(REFIID, void**);
+    auto fn = reinterpret_cast<Fn>(GetProcAddress(hReal, "CreateDXGIFactory1"));
+    if (!fn) return E_FAIL;
+    HRESULT hr = fn(riid, ppFactory);
+    if (SUCCEEDED(hr)) WrapFactoryIfSupported(riid, ppFactory);
+    return hr;
+}
+
+HRESULT WINAPI CreateDXGIFactory2(UINT Flags, REFIID riid, void** ppFactory) {
+    HMODULE hReal = GetRealDXGI();
+    if (!hReal) return E_FAIL;
+    using Fn = HRESULT(WINAPI*)(UINT, REFIID, void**);
+    auto fn = reinterpret_cast<Fn>(GetProcAddress(hReal, "CreateDXGIFactory2"));
+    if (!fn) return E_FAIL;
+    HRESULT hr = fn(Flags, riid, ppFactory);
+    if (SUCCEEDED(hr)) WrapFactoryIfSupported(riid, ppFactory);
+    return hr;
+}
+
+HRESULT WINAPI DXGID3D10CreateDevice(HMODULE d3d10core, IDXGIFactory* factory, IDXGIAdapter* adapter,
+                                     UINT flags, const void* featureLevels, void** ppDevice) {
+    HMODULE hReal = GetRealDXGI();
+    using Fn = HRESULT(WINAPI*)(HMODULE, IDXGIFactory*, IDXGIAdapter*, UINT, const void*, void**);
+    auto fn = hReal ? reinterpret_cast<Fn>(GetProcAddress(hReal, "DXGID3D10CreateDevice")) : nullptr;
+    return fn ? fn(d3d10core, factory, adapter, flags, featureLevels, ppDevice) : E_NOTIMPL;
+}
+
+HRESULT WINAPI DXGID3D10CreateLayeredDevice(void* a, UINT b, void* c, REFIID d, void** e) {
+    HMODULE hReal = GetRealDXGI();
+    using Fn = HRESULT(WINAPI*)(void*, UINT, void*, REFIID, void**);
+    auto fn = hReal ? reinterpret_cast<Fn>(GetProcAddress(hReal, "DXGID3D10CreateLayeredDevice")) : nullptr;
+    return fn ? fn(a, b, c, d, e) : E_NOTIMPL;
+}
+
+SIZE_T WINAPI DXGID3D10GetLayeredDeviceSize(const void* a, UINT b) {
+    HMODULE hReal = GetRealDXGI();
+    using Fn = SIZE_T(WINAPI*)(const void*, UINT);
+    auto fn = hReal ? reinterpret_cast<Fn>(GetProcAddress(hReal, "DXGID3D10GetLayeredDeviceSize")) : nullptr;
+    return fn ? fn(a, b) : 0;
+}
+
+HRESULT WINAPI DXGID3D10RegisterLayers(const void* a, UINT b) {
+    HMODULE hReal = GetRealDXGI();
+    using Fn = HRESULT(WINAPI*)(const void*, UINT);
+    auto fn = hReal ? reinterpret_cast<Fn>(GetProcAddress(hReal, "DXGID3D10RegisterLayers")) : nullptr;
+    return fn ? fn(a, b) : E_NOTIMPL;
+}
+
+HRESULT WINAPI DXGIDeclareAdapterRemovalSupport() {
+    HMODULE hReal = GetRealDXGI();
+    using Fn = HRESULT(WINAPI*)();
+    auto fn = hReal ? reinterpret_cast<Fn>(GetProcAddress(hReal, "DXGIDeclareAdapterRemovalSupport")) : nullptr;
+    return fn ? fn() : E_NOTIMPL;
+}
+
+HRESULT WINAPI DXGIDisableVBlankVirtualization() {
+    HMODULE hReal = GetRealDXGI();
+    using Fn = HRESULT(WINAPI*)();
+    auto fn = hReal ? reinterpret_cast<Fn>(GetProcAddress(hReal, "DXGIDisableVBlankVirtualization")) : nullptr;
+    return fn ? fn() : E_NOTIMPL;
+}
+
+void WINAPI DXGIDumpJournal(void* a) {
+    HMODULE hReal = GetRealDXGI();
+    using Fn = void(WINAPI*)(void*);
+    auto fn = hReal ? reinterpret_cast<Fn>(GetProcAddress(hReal, "DXGIDumpJournal")) : nullptr;
+    if (fn) fn(a);
+}
+
+HRESULT WINAPI DXGIGetDebugInterface1(UINT Flags, REFIID riid, void** pDebug) {
+    HMODULE hReal = GetRealDXGI();
+    using Fn = HRESULT(WINAPI*)(UINT, REFIID, void**);
+    auto fn = hReal ? reinterpret_cast<Fn>(GetProcAddress(hReal, "DXGIGetDebugInterface1")) : nullptr;
+    return fn ? fn(Flags, riid, pDebug) : E_NOTIMPL;
+}
+
+HRESULT WINAPI DXGIReportAdapterConfiguration(void* a) {
+    HMODULE hReal = GetRealDXGI();
+    using Fn = HRESULT(WINAPI*)(void*);
+    auto fn = hReal ? reinterpret_cast<Fn>(GetProcAddress(hReal, "DXGIReportAdapterConfiguration")) : nullptr;
+    return fn ? fn(a) : E_NOTIMPL;
+}
+
+} // extern "C"
+
+// ---------------------------------------------------------------------------
+// DLL Entry Point
+// ---------------------------------------------------------------------------
+BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
+    if (fdwReason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(hinstDLL);
+        LoadConfig(hinstDLL);
+        EnableModernDPI();
+        ApplyCPUAndPowerOptimizations();
+        AutoOptimizeFallout4INIs();
+        if (g_cfg.highResTimer) {
+            if (timeBeginPeriod(1) == TIMERR_NOERROR) {
+                g_timerEnabled = true;
+            }
+        }
+        bool hooked = InstallD3D11IATHook();
+        LogMsg("Fallout4ModernPatch v1.0.0 loaded (IATHook=%d UnlockFPS=%d MaxFPS=%d FlipModel=%d Tearing=%d Latency=%d AutoINI=%d)",
+               hooked, g_cfg.unlockFPS, g_cfg.maxFPS, g_cfg.forceFlipModel, g_cfg.allowTearing, g_cfg.maxFrameLatency, g_cfg.autoOptimizeINI);
+    } else if (fdwReason == DLL_PROCESS_DETACH) {
+        if (g_timerEnabled) {
+            timeEndPeriod(1);
+            g_timerEnabled = false;
+        }
+        if (lpvReserved == nullptr && g_realDXGI) {
+            FreeLibrary(g_realDXGI);
+            g_realDXGI = nullptr;
+        }
+    }
+    return TRUE;
+}
